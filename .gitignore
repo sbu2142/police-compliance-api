@@ -1,0 +1,8 @@
+﻿/.gradle/
+/build/
+/.idea/
+*.iml
+*.hprof
+.kotlin/
+.DS_Store
+Thumbs.db
