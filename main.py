@@ -1,199 +1,233 @@
-"""Home Affairs REST service (Eswatini) - part of the CSC411 compliance system.
+"""Commerce and Industry REST service (Eswatini) - part of the CSC411 compliance system.
 
-Run:  uvicorn app.main:app --port 8001 --reload
-Docs: http://localhost:8001/docs
+Run:  python -m uvicorn main:app --port 8002 --reload
+Docs: http://localhost:8002/docs
 """
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from typing import Optional
 
+from fastapi import FastAPI, HTTPException, Path, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 
-from fastapi import FastAPI, HTTPException, Path, Query, status
-
+import home_affairs_client as ha
 from models import (
-    ImmigrationStatus, Permit, PermitCreate, PermitStatus, PermitStatusUpdate,
-    PermitType, Person, PersonCreate, PersonType, PersonUpdate, Residency,
-    ResidencyCreate, StatusSummary, Visa, VisaCreate,
+    Company, CompanyCompliance, CompanyCreate, CompanyStatus, CompanyUpdate,
+    ComplianceSummary, Employee, EmployeeCheck, EmployeeCreate, EmployeeEnd,
+    EmployeeResult, Licence, LicenceCreate, LicenceStatus, LicenceStatusUpdate,
 )
-from repository import HomeAffairsRepository
+from repository import CommerceRepository
 
 app = FastAPI(
-    title="Home Affairs API",
+    title="Commerce and Industry API",
     version="1.0.0",
-    description="Citizens, residents, permits, visas and immigration status.",
+    description="Company registration, trading licences, employees and employer compliance.",
 )
-repo = HomeAffairsRepository()
-
-from pathlib import Path as FilePath
-from fastapi.responses import FileResponse
-
-DASHBOARD = FilePath(__file__).resolve().parent / "eswatini_home_affairs_dashboard.html"
-
-
-@app.get("/", include_in_schema=False)
-@app.get("/dashboard", include_in_schema=False)
-def dashboard():
-    return FileResponse(DASHBOARD)
+repo = CommerceRepository()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-PersonId = Path(pattern=r"^[A-Za-z0-9]{6,13}$", description="National ID or passport number")
-PermitId = Path(pattern=r"^PRM-\d{4}-\d{4}$", examples=["PRM-2026-0001"])
+RegNo = Path(pattern=r"^[A-Za-z0-9-]{4,20}$", description="Company registration number", examples=["ESW-2015-0042"])
+LicenceId = Path(pattern=r"^LIC-\d{4}-\d{4}$", examples=["LIC-2026-0001"])
+EmployeeId = Path(pattern=r"^EMP-\d{4}$", examples=["EMP-0001"])
 
 
-
-def _person_or_404(person_id: str) -> Person:
-    person = repo.get_person(person_id.upper())
-    if not person:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Person {person_id.upper()} not found")
-    return person
+def _company_or_404(reg_no: str) -> Company:
+    company = repo.get_company(reg_no.upper())
+    if not company:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Company {reg_no.upper()} not found")
+    return company
 
 
 # ------------------------------------------------------------------ health
 @app.get("/health", tags=["meta"])
 def health():
-    return {"service": "home-affairs", "status": "up", "date": date.today()}
+    return {"service": "commerce-industry", "status": "up", "date": date.today()}
 
 
-# ------------------------------------------------------------------ persons
-@app.get("/persons", response_model=list[Person], tags=["persons"])
-def search_persons(name: Optional[str] = Query(default=None, min_length=2, max_length=60)):
-    """List persons, optionally filtered by (partial) name."""
-    return repo.search_persons(name)
+# ------------------------------------------------------------------ companies
+@app.get("/companies", response_model=list[Company], tags=["companies"])
+def search_companies(
+    name: Optional[str] = Query(default=None, min_length=2, max_length=60),
+    company_status: Optional[CompanyStatus] = Query(default=None, alias="status"),
+):
+    """List companies, optionally filtered by (partial) name and status."""
+    return repo.search_companies(name, company_status)
 
 
-@app.post("/persons", response_model=Person, status_code=status.HTTP_201_CREATED, tags=["persons"])
-def register_person(body: PersonCreate):
-    if repo.get_person(body.id_number):
-        raise HTTPException(status.HTTP_409_CONFLICT, f"Person {body.id_number} already registered")
-    return repo.add_person(Person(**body.model_dump()))
+@app.post("/companies", response_model=Company, status_code=status.HTTP_201_CREATED, tags=["companies"])
+def register_company(body: CompanyCreate):
+    if repo.get_company(body.reg_no):
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Company {body.reg_no} is already registered")
+    return repo.add_company(body)
 
 
-@app.get("/persons/{person_id}", response_model=Person, tags=["persons"])
-def get_person(person_id: str = PersonId):
-    return _person_or_404(person_id)
+@app.get("/companies/{reg_no}", response_model=Company, tags=["companies"])
+def get_company(reg_no: str = RegNo):
+    return _company_or_404(reg_no)
 
 
-@app.patch("/persons/{person_id}", response_model=Person, tags=["persons"])
-def update_person(body: PersonUpdate, person_id: str = PersonId):
-    """Correct a person's details (name, date of birth, nationality, type)."""
-    person = _person_or_404(person_id)
-    return repo.update_person(person.id_number, body)
+@app.patch("/companies/{reg_no}", response_model=Company, tags=["companies"])
+def update_company(body: CompanyUpdate, reg_no: str = RegNo):
+    """Correct company details or change its status (e.g. suspend or deregister)."""
+    company = _company_or_404(reg_no)
+    return repo.update_company(company.reg_no, body)
 
 
-@app.get("/persons/{person_id}/permits", response_model=list[Permit], tags=["persons"])
-def person_permits(person_id: str = PersonId, permit_status: Optional[PermitStatus] = Query(default=None, alias="status")):
-    person = _person_or_404(person_id)
-    return repo.permits_for(person.id_number, permit_status)
+# ------------------------------------------------------------------ licences
+@app.get("/companies/{reg_no}/licence", response_model=Licence, tags=["licences"])
+def current_licence(reg_no: str = RegNo):
+    """The licence currently in force (an active one if there is one)."""
+    company = _company_or_404(reg_no)
+    licence = repo.current_licence(company.reg_no)
+    if not licence:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No licence on record for {company.reg_no}")
+    return licence
 
 
-@app.get("/persons/{person_id}/visas", response_model=list[Visa], tags=["persons"])
-def person_visas(person_id: str = PersonId):
-    person = _person_or_404(person_id)
-    return repo.visas_for(person.id_number)
+@app.get("/companies/{reg_no}/licences", response_model=list[Licence], tags=["licences"])
+def licence_history(reg_no: str = RegNo):
+    company = _company_or_404(reg_no)
+    return repo.licences_for(company.reg_no)
 
 
-@app.get("/persons/{person_id}/residency", response_model=Residency, tags=["persons"])
-def person_residency(person_id: str = PersonId):
-    person = _person_or_404(person_id)
-    record = repo.residency_for(person.id_number)
-    if not record:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No residency record for {person.id_number}")
-    return record
+@app.post("/companies/{reg_no}/licences", response_model=Licence, status_code=status.HTTP_201_CREATED, tags=["licences"])
+def issue_licence(body: LicenceCreate, reg_no: str = RegNo):
+    company = _company_or_404(reg_no)
+    if company.status == CompanyStatus.DEREGISTERED:
+        raise HTTPException(422, "A deregistered company cannot be issued a licence")
+    return repo.add_licence(company.reg_no, body)
 
 
-@app.put("/persons/{person_id}/residency", response_model=Residency, tags=["persons"])
-def save_residency(body: ResidencyCreate, person_id: str = PersonId):
-    """Create or replace the residency record of a person."""
-    person = _person_or_404(person_id)
-    return repo.save_residency(person.id_number, body)
+@app.patch("/licences/{licence_id}/status", response_model=Licence, tags=["licences"])
+def update_licence_status(body: LicenceStatusUpdate, licence_id: str = LicenceId):
+    """Suspend or revoke a licence (reason required), or reactivate it."""
+    licence = repo.update_licence_status(licence_id, body.status, body.reason)
+    if not licence:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Licence {licence_id} not found")
+    return licence
 
 
-@app.get("/persons/{person_id}/status", response_model=StatusSummary, tags=["compliance"])
-def immigration_status(person_id: str = PersonId):
-    """Summary used by the Compliance Gateway: is this person lawfully in the
-    country, and are they allowed to work?"""
-    person = _person_or_404(person_id)
-    today = date.today()
-    reasons: list[str] = []
-    permits = repo.permits_for(person.id_number)
-    active = [p for p in permits if p.status == PermitStatus.ACTIVE]
-    work_permits = [p for p in active if p.permit_type == PermitType.WORK]
-    permanent = any(p.permit_type == PermitType.PERMANENT_RESIDENCE for p in active)
+# ------------------------------------------------------------------ employees
+@app.get("/companies/{reg_no}/employees", response_model=list[Employee], tags=["employees"])
+def list_employees(reg_no: str = RegNo, current: bool = Query(default=False, description="Only people still employed")):
+    company = _company_or_404(reg_no)
+    return repo.employees_for(company.reg_no, current_only=current)
 
-    if person.person_type == PersonType.CITIZEN:
-        lawful, can_work = True, True
-        reasons.append("Citizen")
-    elif person.person_type == PersonType.RESIDENT:
-        lawful = bool(active)
-        can_work = bool(work_permits) or permanent
-        if not active:
-            reasons.append("No active permit (expired, revoked or none issued)")
-        if lawful and not can_work:
-            reasons.append("Lawfully resident but no active work permit")
-        for p in permits:
-            if p.status in (PermitStatus.EXPIRED, PermitStatus.REVOKED):
-                why = f": {p.revocation_reason}" if p.revocation_reason else ""
-                reasons.append(f"{p.permit_type.value} permit {p.permit_id} is {p.status.value}{why}")
-    else:  # VISITOR
-        valid_visa = any(v.valid for v in repo.visas_for(person.id_number))
-        lawful, can_work = valid_visa, False
-        reasons.append("Valid visa on record" if valid_visa else "No valid visa on record")
 
-    return StatusSummary(
-        person_id=person.id_number,
-        full_name=f"{person.first_name} {person.last_name}",
-        person_type=person.person_type,
-        immigration_status=ImmigrationStatus.LAWFUL if lawful else ImmigrationStatus.UNLAWFUL,
-        can_work_legally=can_work,
-        active_work_permit_employers=sorted({p.employer_reg_no for p in work_permits if p.employer_reg_no}),
-        reasons=reasons,
-        checked_on=today,
+@app.post("/companies/{reg_no}/employees", response_model=Employee, status_code=status.HTTP_201_CREATED, tags=["employees"])
+def add_employee(body: EmployeeCreate, reg_no: str = RegNo):
+    """Record that a person works for the company.
+
+    The person must be registered with Home Affairs. Work authorisation is NOT
+    blocked here: unauthorised employment is what the compliance check reports.
+    """
+    company = _company_or_404(reg_no)
+    if company.status == CompanyStatus.DEREGISTERED:
+        raise HTTPException(422, "A deregistered company cannot hire employees")
+    try:
+        person = ha.fetch_person(body.person_id)
+    except ha.HomeAffairsUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc))
+    if person is None:
+        raise HTTPException(422, f"Person {body.person_id} is not registered with Home Affairs")
+    if any(e.person_id == body.person_id for e in repo.employees_for(company.reg_no, current_only=True)):
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{body.person_id} is already employed by {company.reg_no}")
+    full_name = f"{person['first_name']} {person['last_name']}"
+    return repo.add_employee(company.reg_no, body, full_name)
+
+
+@app.patch("/companies/{reg_no}/employees/{employee_id}/terminate", response_model=Employee, tags=["employees"])
+def terminate_employee(body: Optional[EmployeeEnd] = None, reg_no: str = RegNo, employee_id: str = EmployeeId):
+    """End an employment (defaults to today)."""
+    company = _company_or_404(reg_no)
+    employee = repo.get_employee(company.reg_no, employee_id)
+    if not employee:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Employee {employee_id} not found at {company.reg_no}")
+    end = (body.end_date if body and body.end_date else date.today())
+    if end < employee.start_date:
+        raise HTTPException(422, "end_date cannot be before start_date")
+    return repo.end_employment(company.reg_no, employee_id, end)
+
+
+# ------------------------------------------------------------------ compliance
+def _check_employee(reg_no: str, employee: Employee) -> EmployeeCheck:
+    """Ask Home Affairs whether this person may legally work for this company."""
+    base = dict(employee_id=employee.employee_id, person_id=employee.person_id,
+                full_name=employee.full_name, job_title=employee.job_title)
+    try:
+        summary = ha.fetch_status(employee.person_id)
+    except ha.HomeAffairsUnavailable as exc:
+        return EmployeeCheck(**base, result=EmployeeResult.UNVERIFIED, reasons=[str(exc)])
+
+    if summary is None:
+        return EmployeeCheck(**base, result=EmployeeResult.UNAUTHORISED,
+                             reasons=["Not registered with Home Affairs"])
+    if summary.get("person_type") == "CITIZEN":
+        return EmployeeCheck(**base, result=EmployeeResult.AUTHORISED, reasons=["Citizen"])
+
+    employers = summary.get("active_work_permit_employers") or []
+    if summary.get("can_work_legally") and reg_no in employers:
+        return EmployeeCheck(**base, result=EmployeeResult.AUTHORISED,
+                             reasons=[f"Active work permit for {reg_no}"])
+    if summary.get("can_work_legally"):
+        reasons = [f"Has a work permit, but not for {reg_no} (permits are for: {', '.join(employers) or 'none'})"]
+    else:
+        reasons = ["No active work permit"] + list(summary.get("reasons") or [])
+    return EmployeeCheck(**base, result=EmployeeResult.UNAUTHORISED, reasons=reasons)
+
+
+@app.get("/companies/{reg_no}/status", response_model=ComplianceSummary, tags=["compliance"])
+def company_status(reg_no: str = RegNo):
+    """Summary used by the Compliance Gateway: is the company registered and
+    licensed, and is every current employee allowed to work for it?"""
+    company = _company_or_404(reg_no)
+    issues: list[str] = []
+
+    if company.status != CompanyStatus.ACTIVE:
+        issues.append(f"Company registration status is {company.status.value}")
+
+    licence = repo.current_licence(company.reg_no)
+    if licence is None:
+        issues.append("No licence on record")
+    elif licence.status != LicenceStatus.ACTIVE:
+        why = f": {licence.suspension_reason}" if licence.suspension_reason else ""
+        issues.append(f"Licence {licence.licence_id} is {licence.status.value}{why}")
+
+    employees = repo.employees_for(company.reg_no, current_only=True)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        checks = list(pool.map(lambda e: _check_employee(company.reg_no, e), employees))
+
+    unauthorised = [c for c in checks if c.result == EmployeeResult.UNAUTHORISED]
+    unverified = [c for c in checks if c.result == EmployeeResult.UNVERIFIED]
+    for c in unauthorised:
+        issues.append(f"Employee {c.person_id} ({c.full_name or 'unknown'}) is not authorised to work: {c.reasons[0]}")
+
+    if issues:
+        overall = CompanyCompliance.NON_COMPLIANT
+    elif unverified:
+        overall = CompanyCompliance.INCOMPLETE
+        issues.append(f"{len(unverified)} employee(s) could not be verified with Home Affairs")
+    else:
+        overall = CompanyCompliance.COMPLIANT
+
+    return ComplianceSummary(
+        reg_no=company.reg_no,
+        company_name=company.name,
+        company_status=company.status,
+        licence_id=licence.licence_id if licence else None,
+        licence_status=licence.status if licence else None,
+        licence_expiry=licence.expiry_date if licence else None,
+        overall=overall,
+        employees_checked=len(checks),
+        employees_unauthorised=len(unauthorised),
+        employees_unverified=len(unverified),
+        issues=issues,
+        employee_checks=checks,
+        checked_on=date.today(),
     )
-
-
-# ------------------------------------------------------------------ visas
-@app.post("/visas", response_model=Visa, status_code=status.HTTP_201_CREATED, tags=["visas"])
-def issue_visa(body: VisaCreate):
-    person = _person_or_404(body.person_id)
-    if person.person_type == PersonType.CITIZEN:
-        raise HTTPException(422, "Citizens cannot be issued visas")
-    return repo.issue_visa(body.model_copy(update={"person_id": person.id_number}))
-
-
-# ------------------------------------------------------------------ permits
-@app.get("/permits", response_model=list[Permit], tags=["permits"])
-def list_permits(permit_status: Optional[PermitStatus] = Query(default=None, alias="status")):
-    """All permits in the system, optionally filtered by effective status."""
-    return repo.list_permits(status=permit_status)
-
-
-@app.post("/permits", response_model=Permit, status_code=status.HTTP_201_CREATED, tags=["permits"])
-def issue_permit(body: PermitCreate):
-    person = _person_or_404(body.person_id)
-    if person.person_type == PersonType.CITIZEN:
-        raise HTTPException(422, "Citizens cannot be issued permits")
-    return repo.add_permit(body.model_copy(update={"person_id": person.id_number}))
-
-
-@app.get("/permits/{permit_id}", response_model=Permit, tags=["permits"])
-def get_permit(permit_id: str = PermitId):
-    permit = repo.get_permit(permit_id)
-    if not permit:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Permit {permit_id} not found")
-    return permit
-
-
-@app.patch("/permits/{permit_id}/status", response_model=Permit, tags=["permits"])
-def update_permit_status(body: PermitStatusUpdate, permit_id: str = PermitId):
-    """Revoke a permit (reason required) or activate a pending one."""
-    permit = repo.update_permit_status(permit_id, body.status, body.reason)
-    if not permit:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Permit {permit_id} not found")
-    return permit
