@@ -1,179 +1,160 @@
-"""Domain models and request/response schemas for the Home Affairs service."""
+"""Domain models and request/response schemas for the Commerce and Industry service."""
 from datetime import date
 from enum import Enum
 from typing import Optional
 
 from pydantic import BaseModel, Field, model_validator
 
-ID_PATTERN = r"^[A-Z0-9]{6,13}$"  # national ID (13 digits) or passport number
-REG_PATTERN = r"^[A-Z0-9/-]{4,20}$"  # company registration number
+ID_PATTERN = r"^[A-Z0-9]{6,13}$"   # employee national ID / passport number (same as Home Affairs)
+REG_PATTERN = r"^[A-Z0-9-]{4,20}$"  # company registration number, e.g. ESW-2015-0042
 
 
-class PersonType(str, Enum):
-    CITIZEN = "CITIZEN"
-    RESIDENT = "RESIDENT"
-    VISITOR = "VISITOR"
+class District(str, Enum):
+    HHOHHO = "Hhohho"
+    MANZINI = "Manzini"
+    LUBOMBO = "Lubombo"
+    SHISELWENI = "Shiselweni"
 
 
-class PermitType(str, Enum):
-    WORK = "WORK"
-    STUDY = "STUDY"
-    BUSINESS = "BUSINESS"
-    TEMPORARY_RESIDENCE = "TEMPORARY_RESIDENCE"
-    PERMANENT_RESIDENCE = "PERMANENT_RESIDENCE"
-
-
-class PermitStatus(str, Enum):
-    PENDING = "PENDING"
+class CompanyStatus(str, Enum):
     ACTIVE = "ACTIVE"
-    EXPIRED = "EXPIRED"
+    SUSPENDED = "SUSPENDED"
+    DEREGISTERED = "DEREGISTERED"
+
+
+class LicenceType(str, Enum):
+    TRADING = "TRADING"
+    INDUSTRIAL = "INDUSTRIAL"
+    PROFESSIONAL = "PROFESSIONAL"
+
+
+class LicenceStatus(str, Enum):
+    ACTIVE = "ACTIVE"
+    EXPIRED = "EXPIRED"      # derived from expiry_date, never stored
+    SUSPENDED = "SUSPENDED"
     REVOKED = "REVOKED"
 
 
-class VisaType(str, Enum):
-    TOURIST = "TOURIST"
-    BUSINESS = "BUSINESS"
-    TRANSIT = "TRANSIT"
-    EXEMPT = "EXEMPT"  # visa-exempt nationalities (e.g. SADC)
+class CompanyCompliance(str, Enum):
+    COMPLIANT = "COMPLIANT"
+    NON_COMPLIANT = "NON_COMPLIANT"
+    INCOMPLETE = "INCOMPLETE"  # some employees could not be verified (Home Affairs unreachable)
 
 
-class ImmigrationStatus(str, Enum):
-    LAWFUL = "LAWFUL"
-    UNLAWFUL = "UNLAWFUL"
+class EmployeeResult(str, Enum):
+    AUTHORISED = "AUTHORISED"
+    UNAUTHORISED = "UNAUTHORISED"
+    UNVERIFIED = "UNVERIFIED"
 
 
-# ---------------------------------------------------------------- Person
-class PersonCreate(BaseModel):
-    id_number: str = Field(pattern=ID_PATTERN, examples=["8801015800081"])
-    first_name: str = Field(min_length=1, max_length=60)
-    last_name: str = Field(min_length=1, max_length=60)
-    date_of_birth: date
-    nationality: str = Field(min_length=2, max_length=60, examples=["Eswatini"])
-    person_type: PersonType
+# ---------------------------------------------------------------- Company
+class CompanyCreate(BaseModel):
+    reg_no: str = Field(pattern=REG_PATTERN, examples=["ESW-2015-0042"])
+    name: str = Field(min_length=2, max_length=120)
+    sector: str = Field(min_length=2, max_length=60)
+    address: str = Field(min_length=3, max_length=150)
+    district: District
+    registration_date: date
 
     @model_validator(mode="after")
-    def dob_in_past(self):
-        if self.date_of_birth >= date.today():
-            raise ValueError("date_of_birth must be in the past")
+    def not_future(self):
+        if self.registration_date > date.today():
+            raise ValueError("registration_date cannot be in the future")
         return self
 
 
-class Person(PersonCreate):
-    pass
+class Company(CompanyCreate):
+    status: CompanyStatus = CompanyStatus.ACTIVE
 
 
-class PersonUpdate(BaseModel):
-    """Fields that can be corrected after registration (the ID cannot change)."""
-
-    first_name: Optional[str] = Field(default=None, min_length=1, max_length=60)
-    last_name: Optional[str] = Field(default=None, min_length=1, max_length=60)
-    date_of_birth: Optional[date] = None
-    nationality: Optional[str] = Field(default=None, min_length=2, max_length=60)
-    person_type: Optional[PersonType] = None
+class CompanyUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    sector: Optional[str] = Field(default=None, min_length=2, max_length=60)
+    address: Optional[str] = Field(default=None, min_length=3, max_length=150)
+    district: Optional[District] = None
+    status: Optional[CompanyStatus] = None
 
     @model_validator(mode="after")
-    def check_update(self):
+    def at_least_one(self):
         if all(v is None for v in self.model_dump().values()):
             raise ValueError("provide at least one field to update")
-        if self.date_of_birth and self.date_of_birth >= date.today():
-            raise ValueError("date_of_birth must be in the past")
         return self
 
 
-# ---------------------------------------------------------------- Permit
-class PermitCreate(BaseModel):
-    person_id: str = Field(pattern=ID_PATTERN)
-    permit_type: PermitType
+# ---------------------------------------------------------------- Licence
+class LicenceCreate(BaseModel):
+    licence_type: LicenceType
     issue_date: date
     expiry_date: date
-    employer_reg_no: Optional[str] = Field(
-        default=None,
-        pattern=REG_PATTERN,
-        description="Company registration number (links to Commerce & Industry). "
-        "Required for WORK permits.",
-    )
 
     @model_validator(mode="after")
-    def check_rules(self):
+    def dates(self):
         if self.expiry_date <= self.issue_date:
             raise ValueError("expiry_date must be after issue_date")
-        if self.permit_type == PermitType.WORK and not self.employer_reg_no:
-            raise ValueError("employer_reg_no is required for WORK permits")
         return self
 
 
-class Permit(PermitCreate):
-    permit_id: str
-    status: PermitStatus
-    revocation_reason: Optional[str] = None
+class Licence(LicenceCreate):
+    licence_id: str
+    reg_no: str
+    status: LicenceStatus
+    suspension_reason: Optional[str] = None
 
 
-class PermitStatusUpdate(BaseModel):
-    status: PermitStatus
+class LicenceStatusUpdate(BaseModel):
+    status: LicenceStatus
     reason: Optional[str] = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
-    def reason_for_revocation(self):
-        if self.status == PermitStatus.REVOKED and not self.reason:
-            raise ValueError("a reason is required when revoking a permit")
-        if self.status == PermitStatus.EXPIRED:
+    def rules(self):
+        if self.status == LicenceStatus.EXPIRED:
             raise ValueError("EXPIRED is derived from expiry_date and cannot be set")
+        if self.status in (LicenceStatus.SUSPENDED, LicenceStatus.REVOKED) and not self.reason:
+            raise ValueError("a reason is required when suspending or revoking a licence")
         return self
 
 
-# ---------------------------------------------------------------- Visa / Residency
-class VisaCreate(BaseModel):
-    person_id: str = Field(pattern=ID_PATTERN)
-    visa_type: VisaType
-    entry_date: date
-    valid_until: date
-
-    @model_validator(mode="after")
-    def check_dates(self):
-        if self.valid_until <= self.entry_date:
-            raise ValueError("valid_until must be after entry_date")
-        return self
+# ---------------------------------------------------------------- Employee
+class EmployeeCreate(BaseModel):
+    person_id: str = Field(pattern=ID_PATTERN, examples=["AB1234567"])
+    job_title: str = Field(min_length=2, max_length=80)
+    start_date: date
 
 
-class Visa(BaseModel):
-    visa_id: str
-    person_id: str
-    visa_type: VisaType
-    entry_date: date
-    valid_until: date
-    valid: bool = True  # computed on read
+class Employee(EmployeeCreate):
+    employee_id: str
+    reg_no: str
+    full_name: Optional[str] = None  # copied from Home Affairs when the employee is added
+    end_date: Optional[date] = None
 
 
-class ResidencyCreate(BaseModel):
-    address: str = Field(min_length=3, max_length=150)
-    district: str = Field(min_length=2, max_length=40)
-    since: date
-    verified: bool = False
-
-    @model_validator(mode="after")
-    def since_not_future(self):
-        if self.since > date.today():
-            raise ValueError("since cannot be in the future")
-        return self
+class EmployeeEnd(BaseModel):
+    end_date: Optional[date] = None  # defaults to today
 
 
-class Residency(BaseModel):
-    person_id: str
-    address: str
-    district: str
-    since: date
-    verified: bool
-
-
-# ---------------------------------------------------------------- Status summary
-class StatusSummary(BaseModel):
-    """Compact result consumed by the Compliance Gateway."""
-
+# ---------------------------------------------------------------- Compliance summary
+class EmployeeCheck(BaseModel):
+    employee_id: str
     person_id: str
     full_name: Optional[str] = None
-    person_type: Optional[PersonType] = None
-    immigration_status: ImmigrationStatus
-    can_work_legally: bool
-    active_work_permit_employers: list[str] = []
+    job_title: str
+    result: EmployeeResult
     reasons: list[str] = []
+
+
+class ComplianceSummary(BaseModel):
+    """Compact result consumed by the Compliance Gateway."""
+
+    reg_no: str
+    company_name: str
+    company_status: CompanyStatus
+    licence_id: Optional[str] = None
+    licence_status: Optional[LicenceStatus] = None
+    licence_expiry: Optional[date] = None
+    overall: CompanyCompliance
+    employees_checked: int
+    employees_unauthorised: int
+    employees_unverified: int
+    issues: list[str] = []
+    employee_checks: list[EmployeeCheck] = []
     checked_on: date
